@@ -35,7 +35,11 @@ def transfers(frm, to, vault, wallet, contracts):
         if not key:
             return out
 
-with urllib.request.urlopen("https://snuggle.lptracker.info/api/cashout-log", timeout=30) as f:
+import base64
+req = urllib.request.Request("https://snuggle.lptracker.info/api/cashout-log")
+if os.environ.get("PASSWORD"):
+    req.add_header("Authorization", "Basic " + base64.b64encode((":" + os.environ["PASSWORD"]).encode()).decode())
+with urllib.request.urlopen(req, timeout=30) as f:
     log = json.load(f)["entries"]
 head = int(rpc("eth_blockNumber", []), 16)
 print(f"production log entries: {len(log)}; head block {head}")
