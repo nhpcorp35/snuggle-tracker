@@ -591,8 +591,10 @@ def _closed_positions_file_path(protocol: str) -> str:
 
 
 TRANSFER_TOPIC = "0x" + Web3.keccak(text="Transfer(address,address,uint256)").hex().lstrip("0x")
-CASHOUT_POLL_INTERVAL = 90  # seconds — matches Base's ~2s blocks comfortably
-CASHOUT_CHUNK_BLOCKS = 10  # Alchemy free-tier eth_getLogs cap, confirmed directly
+CASHOUT_POLL_INTERVAL = 600  # seconds — one indexed query per protocol per cycle
+# Previously scanned eth_getLogs in 10-block chunks (free-tier cap), which cost
+# ~4,300 calls per token per day on Base and exhausted the Alchemy CU quota.
+# alchemy_getAssetTransfers covers any block range in one (paged) call.
 
 ERC20_MINI_ABI = [{
     "inputs": [], "name": "decimals",
@@ -622,19 +624,32 @@ def _cashout_log_file_path() -> str:
     return os.path.join(HISTORY_DIR, "cashout_log.json")
 
 
-def _get_logs_raw(rpc_url: str, token_addr: str, from_block: int, to_block: int, from_topic: str, to_topic: str) -> list:
-    payload = {
-        "jsonrpc": "2.0", "id": 1, "method": "eth_getLogs",
-        "params": [{
+def _get_asset_transfers(rpc_url: str, from_block: int, to_block: int, from_addr: str, to_addr: str, contracts: list) -> list:
+    """All ERC-20 transfers from_addr -> to_addr for the given token
+    contracts in [from_block, to_block], via Alchemy's indexed
+    alchemy_getAssetTransfers (no block-range cap, paged at 1000)."""
+    transfers = []
+    page_key = None
+    while True:
+        params = {
             "fromBlock": hex(from_block), "toBlock": hex(to_block),
-            "address": token_addr, "topics": [TRANSFER_TOPIC, from_topic, to_topic],
-        }],
-    }
-    resp = requests.post(rpc_url, json=payload, timeout=20)
-    data = resp.json()
-    if "error" in data:
-        raise RuntimeError(f"RPC error: {data['error']}")
-    return data["result"]
+            "fromAddress": from_addr, "toAddress": to_addr,
+            "contractAddresses": contracts,
+            "category": ["erc20"],
+            "excludeZeroValue": True,
+            "maxCount": hex(1000),
+        }
+        if page_key:
+            params["pageKey"] = page_key
+        payload = {"jsonrpc": "2.0", "id": 1, "method": "alchemy_getAssetTransfers", "params": [params]}
+        resp = requests.post(rpc_url, json=payload, timeout=20)
+        data = resp.json()
+        if "error" in data:
+            raise RuntimeError(f"RPC error: {data['error']}")
+        transfers.extend(data["result"]["transfers"])
+        page_key = data["result"].get("pageKey")
+        if not page_key:
+            return transfers
 
 
 def check_cashout_transfers():
@@ -644,12 +659,11 @@ def check_cashout_transfers():
     positions. Confirmed on-chain earlier that these land as direct
     transfers in the same rebalance transaction, not a separate claim.
 
-    Chunks in CASHOUT_CHUNK_BLOCKS-block windows (Alchemy free-tier
-    eth_getLogs cap, hit directly and confirmed via the RPC's own
-    error message — not guessed). Starts tracking from whenever this
-    first runs, not retroactively (rebuilding history would need
-    tens of thousands of chunked calls per position, not practical
-    with this RPC tier)."""
+    Uses one alchemy_getAssetTransfers query per protocol per cycle
+    covering the whole block range since the last check. Starts
+    tracking from whenever this first runs, not retroactively. The
+    checkpoint only advances when every protocol's query succeeded,
+    so a failed cycle is retried instead of silently skipped."""
     w3 = get_w3()
     if w3 is None:
         return
@@ -670,6 +684,7 @@ def check_cashout_transfers():
         ("maxfi", DEFAULT_WALLET_MAXFI, MAXFI_VAULT_ADDRESS, MAXFI_VIEWHELPER_ADDRESS),
     ]
     new_entries = []
+    all_ok = True
     for protocol, wallet, vault_addr, view_helper_addr in cases:
         if not wallet:
             continue
@@ -677,6 +692,7 @@ def check_cashout_transfers():
             positions = fetch_snuggle_positions(wallet, w3, vault_addr, view_helper_addr)
         except Exception as e:
             app.logger.warning("Cashout check: position fetch failed for %s: %s", protocol, e)
+            all_ok = False
             continue
 
         token_addrs = set()
@@ -684,31 +700,32 @@ def check_cashout_transfers():
             token_addrs.add(p["token0"]["address"])
             token_addrs.add(p["token1"]["address"])
 
-        from_topic = "0x" + "0" * 24 + vault_addr[2:].lower()
-        to_topic = "0x" + "0" * 24 + wallet[2:].lower()
-
-        for token_addr in token_addrs:
-            b = last_checked + 1
-            while b <= current_block:
-                chunk_to = min(b + CASHOUT_CHUNK_BLOCKS - 1, current_block)
-                try:
-                    logs = _get_logs_raw(rpc_url, token_addr, b, chunk_to, from_topic, to_topic)
-                    for log in logs:
-                        sym, dec = _token_meta_cached(w3, token_addr)
-                        raw_amount = int(log["data"], 16)
-                        amount = raw_amount / (10 ** dec)
-                        new_entries.append({
-                            "protocol": protocol,
-                            "token_symbol": sym,
-                            "token_address": token_addr,
-                            "amount": amount,
-                            "tx_hash": log["transactionHash"],
-                            "block_number": int(log["blockNumber"], 16),
-                            "detected_at": time.time(),
-                        })
-                except Exception as e:
-                    app.logger.warning("Cashout check: log fetch failed for %s [%d,%d]: %s", token_addr, b, chunk_to, e)
-                b += CASHOUT_CHUNK_BLOCKS
+        if not token_addrs:
+            continue
+        try:
+            transfers = _get_asset_transfers(
+                rpc_url, last_checked + 1, current_block, vault_addr, wallet, sorted(token_addrs))
+        except Exception as e:
+            app.logger.warning("Cashout check: transfer query failed for %s [%d,%d]: %s",
+                               protocol, last_checked + 1, current_block, e)
+            all_ok = False
+            continue
+        for t in transfers:
+            raw = t.get("rawContract") or {}
+            token_addr = raw.get("address")
+            if not token_addr or raw.get("value") is None:
+                continue
+            match = next((a for a in token_addrs if a.lower() == token_addr.lower()), token_addr)
+            sym, dec = _token_meta_cached(w3, match)
+            new_entries.append({
+                "protocol": protocol,
+                "token_symbol": sym,
+                "token_address": match,
+                "amount": int(raw["value"], 16) / (10 ** dec),
+                "tx_hash": t["hash"],
+                "block_number": int(t["blockNum"], 16),
+                "detected_at": time.time(),
+            })
 
     if new_entries:
         # Value in USD using current prices — a reasonable snapshot
@@ -721,10 +738,13 @@ def check_cashout_transfers():
 
         with _history_lock:
             log = _read_json_locked(_cashout_log_file_path(), [])
-            log.extend(new_entries)
+            seen = {(e.get("tx_hash"), (e.get("token_address") or "").lower(), e.get("amount")) for e in log}
+            log.extend(e for e in new_entries
+                       if (e["tx_hash"], e["token_address"].lower(), e["amount"]) not in seen)
             _write_json_locked_nolock(_cashout_log_file_path(), log)
 
-    _write_json_locked(_cashout_state_file_path(), {"last_checked_block": current_block})
+    if all_ok:
+        _write_json_locked(_cashout_state_file_path(), {"last_checked_block": current_block})
 
 
 def _cashout_loop():
